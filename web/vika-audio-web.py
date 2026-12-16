@@ -68,6 +68,43 @@ def _inside(root, real):
     return real == root or real.startswith(root + os.sep)
 
 
+def _other_fs(path):
+    """True, якщо path лежить на іншій файловій системі, ніж медіатека."""
+    try:
+        return os.lstat(path).st_dev != os.stat(MEDIA).st_dev
+    except OSError:
+        return True
+
+
+def _writable(path):
+    """True, якщо на path можна писати (права й read-only ФС)."""
+    return os.access(path, os.W_OK)
+
+
+def _ro_dir(path):
+    """Тека недоступна на запис: інша ФС або немає W_OK (права/ro-ФС)."""
+    return _other_fs(path) or not _writable(path)
+
+
+def _require_writable_dir(path, what="Папка"):
+    """Відмова 400/403, якщо в path не можна писати (флешка/ro-ФС/права)."""
+    if _other_fs(path):
+        raise ApiError(403, f"{what} на іншій файловій системі — змінювати не можна")
+    if not _writable(path):
+        raise ApiError(403, f"{what} недоступна на запис (read-only)")
+
+
+def _require_removable(full, rel=""):
+    """Джерело для 🗑/➡: повинно бути на тій самій ФС і в доступній на запис теці."""
+    if _other_fs(full):
+        raise ApiError(403, f"«{rel or os.path.basename(full)}» на іншій файловій системі "
+                            f"— змінювати не можна")
+    parent = os.path.dirname(full) or MEDIA
+    if not _writable(parent):
+        raise ApiError(403, f"Папка «{rel or os.path.basename(full)}» недоступна на запис "
+                            f"(read-only)")
+
+
 def media_path(rel, allow_trash=False, must_exist=True):
     rel = norm_rel(rel)
     if rel and rel.split("/")[0] == TRASH_NAME and not allow_trash:
@@ -319,8 +356,10 @@ def op_list(rel):
     key = lambda x: x["name"].casefold()
     dirs.sort(key=key)
     files.sort(key=key)
+    for d in dirs:
+        d["ro"] = _ro_dir(os.path.join(full, d["name"]))
     du = shutil.disk_usage(MEDIA)
-    return {"path": rel, "dirs": dirs, "files": files,
+    return {"path": rel, "dirs": dirs, "files": files, "ro": _ro_dir(full),
             "disk": {"free": du.free, "total": du.total, "used": du.used},
             "update": _upd_last}
 
@@ -330,10 +369,14 @@ def op_mkdir(rel, name):
     name = check_name(name)
     if prel == "" and name == TRASH_NAME:
         raise ApiError(400, "Неверное имя")
+    _require_writable_dir(parent)
     new = os.path.join(parent, name)
     if os.path.lexists(new):
         raise ApiError(409, "Уже существует: " + name)
-    os.mkdir(new, 0o750)
+    try:
+        os.mkdir(new, 0o750)
+    except OSError as e:
+        raise ApiError(403, "Нельзя создать папку: " + (e.strerror or str(e)))
     return {"ok": True, "path": (prel + "/" if prel else "") + name}
 
 
@@ -353,8 +396,12 @@ def op_rename(rel, name):
     dst = os.path.join(os.path.dirname(full), name)
     if dst == full:
         return {"ok": True, "path": rel}
+    _require_removable(full, rel)
     _check_dest_free(dst)
-    os.rename(full, dst)
+    try:
+        os.rename(full, dst)
+    except OSError as e:
+        raise ApiError(403, "Нельзя переименовать: " + (e.strerror or str(e)))
     new_rel = (parent_rel + "/" if parent_rel else "") + name
     changed = update_refs(rel, new_rel)
     schedule_update()
@@ -372,9 +419,14 @@ def op_move(rel, dest):
         raise ApiError(400, "Нельзя переместить папку в саму себя")
     if os.path.dirname(full) == dfull:
         return {"ok": True, "path": rel}
+    _require_removable(full, rel)
+    _require_writable_dir(dfull, "Папка назначения")
     dst = os.path.join(dfull, os.path.basename(full))
     _check_dest_free(dst)
-    shutil.move(full, dst)
+    try:
+        shutil.move(full, dst)
+    except OSError as e:
+        raise ApiError(403, "Нельзя переместить: " + (e.strerror or str(e)))
     new_rel = (drel + "/" if drel else "") + os.path.basename(full)
     changed = update_refs(rel, new_rel)
     schedule_update()
@@ -385,6 +437,7 @@ def op_delete(rel):
     full, rel = media_path(rel)
     if rel == "":
         raise ApiError(400, "Корень удалить нельзя")
+    _require_removable(full, rel)
     with _lock:
         tid = to_trash(full, "media", rel)
     schedule_update()
@@ -448,6 +501,7 @@ def op_upload(dirrel, name, rfile, length):
     name = check_name(name)
     if name.startswith("."):
         raise ApiError(400, "Имя не может начинаться с точки")
+    _require_writable_dir(parent)
     dst = os.path.join(parent, name)
     if os.path.lexists(dst):
         raise ApiError(409, "Уже существует: " + name)
@@ -710,6 +764,7 @@ def op_track_trash(body):
         raise ApiError(400, "Это не файл")
     if not is_audio(os.path.basename(full)):
         raise ApiError(400, "Это не аудиофайл")
+    _require_removable(full, rel)
     st = player_state()
     was_current = st.get("file") == rel and st.get("state") in ("playing", "paused")
     skipped = False
@@ -1368,16 +1423,21 @@ const join=(a,b)=>a?a+'/'+b:b;
 function disk(d){if(d)$('#disk').textContent='Свободно '+fmt(d.free)+' из '+fmt(d.total)}
 // ---------- files
 async function load(p){try{listing=await api('/api/list?path='+encodeURIComponent(p));cur=listing.path;sel.clear();renderFiles();disk(listing.disk)}catch(e){toast(e.message,1)}}
+function roNow(){return !!(listing&&listing.ro)}
 function renderFiles(){const c=$('#crumb');c.textContent='';c.append(E('a',{onclick:()=>load('')},'🏠 Медиатека'));let acc='';for(const s of (cur?cur.split('/'):[])){acc=join(acc,s);const a=acc;c.append(E('span',{},' / '),E('a',{onclick:()=>load(a)},s))}
  const tb=$('#fl');tb.textContent='';
  if(cur){const up=cur.includes('/')?cur.slice(0,cur.lastIndexOf('/')):'';tb.append(E('tr',{},E('td'),E('td',{cls:'nm',onclick:()=>load(up)},'⬆ ..'),E('td'),E('td')))}
- for(const d of listing.dirs){const p=join(cur,d.name);tb.append(E('tr',{},E('td'),E('td',{cls:'nm dir',onclick:()=>load(p)},'📁 '+d.name),E('td',{cls:'sz'},d.count+' шт.'),
-  E('td',{cls:'ac'},E('button',{cls:'sm go',title:'Играть папку',onclick:()=>playFolder(p)},'▶'),' ',E('button',{cls:'sm',title:'Переименовать',onclick:()=>rename(p,d.name)},'✏️'),' ',E('button',{cls:'sm',title:'Переместить',onclick:()=>moveItems([p])},'➡'),' ',E('button',{cls:'sm del',title:'Удалить',onclick:()=>delItems([p])},'🗑'))))}
+ const ro=roNow();
+ for(const d of listing.dirs){const p=join(cur,d.name);const dro=ro||d.ro;tb.append(E('tr',{},E('td'),E('td',{cls:'nm dir',onclick:()=>load(p)},'📁 '+d.name+(d.ro?' 🔒':'')),E('td',{cls:'sz'},d.count+' шт.'),
+  E('td',{cls:'ac'},E('button',{cls:'sm go',title:'Играть папку',onclick:()=>playFolder(p)},'▶'),' ',...(dro?[]:[E('button',{cls:'sm',title:'Переименовать',onclick:()=>rename(p,d.name)},'✏️'),' ',E('button',{cls:'sm',title:'Переместить',onclick:()=>moveItems([p])},'➡'),' ',E('button',{cls:'sm del',title:'Удалить',onclick:()=>delItems([p])},'🗑')]))))}
  for(const f of listing.files){const p=join(cur,f.name);const cb=E('input',{type:'checkbox'});cb.checked=sel.has(p);cb.onchange=()=>{cb.checked?sel.add(p):sel.delete(p);updSel()};
   tb.append(E('tr',{},E('td',{},cb),E('td',{cls:'nm',onclick:()=>{cb.checked=!cb.checked;cb.onchange()}},'🎵 '+f.name),E('td',{cls:'sz'},fmt(f.size)),
-  E('td',{cls:'ac'},...(f.audio?[E('button',{cls:'sm go',title:'Играть',onclick:()=>playFile(p)},'▶'),' ',E('button',{cls:'sm',title:'В очередь',onclick:()=>enqueue(p)},'⊕'),' ']:[]),E('button',{cls:'sm',title:'В плейлист',onclick:()=>addToPl([p])},'➕'),' ',E('button',{cls:'sm',title:'Переименовать',onclick:()=>rename(p,f.name)},'✏️'),' ',E('button',{cls:'sm',title:'Переместить',onclick:()=>moveItems([p])},'➡'),' ',E('button',{cls:'sm del',title:'Удалить',onclick:()=>delItems([p])},'🗑'))))}
+  E('td',{cls:'ac'},...(f.audio?[E('button',{cls:'sm go',title:'Играть',onclick:()=>playFile(p)},'▶'),' ',E('button',{cls:'sm',title:'В очередь',onclick:()=>enqueue(p)},'⊕'),' ']:[]),E('button',{cls:'sm',title:'В плейлист',onclick:()=>addToPl([p])},'➕'),... (ro?[]:[' ',E('button',{cls:'sm',title:'Переименовать',onclick:()=>rename(p,f.name)},'✏️'),' ',E('button',{cls:'sm',title:'Переместить',onclick:()=>moveItems([p])},'➡'),' ',E('button',{cls:'sm del',title:'Удалить',onclick:()=>delItems([p])},'🗑')]))))}
+ const old=$('#roHint');if(old)old.remove();
+ if(ro){const b=document.createElement('div');b.className='muted';b.id='roHint';b.style.padding='6px 8px';b.textContent='🔒 Папка только для чтения — запись, переименование и удаление недоступны';
+  const body=$('#filesBody');if(body)body.insertBefore(b,body.firstChild)}
  if(!listing.dirs.length&&!listing.files.length)tb.append(E('tr',{},E('td'),E('td',{cls:'muted'},'Пусто'),E('td'),E('td')));
- $('#all').checked=false;updSel()}
+ $('#all').checked=false;updSel();$('#bMk').disabled=ro;$('#bUp').disabled=ro}
 function updSel(){const n=sel.size;for(const b of ['#bAddSel','#bMoveSel','#bDelSel'])$(b).disabled=!n;if(n){$('#bAddSel').textContent='➕ В плейлист… ('+n+')'}else $('#bAddSel').textContent='➕ В плейлист…'}
 $('#all').onchange=e=>{sel.clear();if(e.target.checked)for(const f of listing.files)sel.add(join(cur,f.name));renderFiles();if(e.target.checked)$('#all').checked=true};
 $('#bRef').onclick=()=>load(cur);
