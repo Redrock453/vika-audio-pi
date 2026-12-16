@@ -1,0 +1,19 @@
+[Unit]
+Description=Vika Audio web editor for files and playlists (LAN only, port 8080)
+# Local files only; no network-online dependency, independent of the player.
+After=local-fs.target
+
+[Service]
+Type=simple
+User=vika
+Group=vika
+ExecStart=/usr/bin/python3 /home/vika/vika-audio-pi/web/vika-audio-web.py
+Environment=PYTHONUNBUFFERED=1
+Environment=VIKA_WEB_PORT=8080
+Restart=on-failure
+RestartSec=3
+MemoryMax=96M
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=multi-user.target
