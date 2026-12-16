@@ -285,7 +285,7 @@ VIKA_USB_DEVICE="/dev/disk/by-label/VIKA_AUDIO"
   `chmod 0640` — иначе MPD не стартует (`Permission denied`).
   После `systemctl restart vika-audio` проверка: `ss -ltnp | grep 6600`.
 
-  В MALP: сервер `10.217.127.59` (или `vika-audio.local`), порт `6600`,
+  В MALP: сервер `<LAN-IP-PI>` (или `vika-audio.local`), порт `6600`,
   пароль пустой. Порт доступен только в домашней сети; Pi не публикует его
   в интернет и не требует Wi-Fi для локального воспроизведения. Пароля нет:
   любой в той же сети может управлять плеером.
